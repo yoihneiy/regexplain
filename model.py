@@ -26,20 +26,30 @@ class DeepBindCNN(nn.Module):
         self.conv2 = nn.Conv1d(n_filters, n_filters, kernel_size=kernel2)
         self.fc1 = nn.Linear(n_filters, hidden)
         self.fc2 = nn.Linear(hidden, 1)
-        self.relu = nn.ReLU()
+
+        # THREE SEPARATE ReLU MODULES, not one reused three times. ReLU is
+        # stateless so this is mathematically identical, but Captum's DeepLift
+        # attaches forward/backward hooks to each non-linearity to apply the
+        # Rescale rule. A module used at three different depths receives three
+        # sets of hook calls it cannot tell apart, and the attributions come
+        # out silently wrong. Carries no parameters, so existing checkpoints
+        # still load unchanged.
+        self.relu1 = nn.ReLU()
+        self.relu2 = nn.ReLU()
+        self.relu3 = nn.ReLU()
 
     def forward(self, x):
         # x: (batch, 4, length)
-        x = self.relu(self.conv1(x))
+        x = self.relu1(self.conv1(x))
         x = self.pool1(x)
-        x = self.relu(self.conv2(x))
+        x = self.relu2(self.conv2(x))
 
         # Global max pool over position: "was this pattern present anywhere?"
         # This is what makes the model position-invariant, which matters
         # because the simulation embeds motifs at random positions.
         x = x.max(dim=2).values
 
-        x = self.relu(self.fc1(x))
+        x = self.relu3(self.fc1(x))
         return self.fc2(x)          # logits, shape (batch, 1)
 
 
