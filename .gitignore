@@ -1,0 +1,19 @@
+# Environment
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Supplied data: referenced by name, not committed (see handout Section 10)
+*.npz
+
+# Generated artifacts
+results/
+figures/
+checkpoints/
+*.pt
+*.pth
+
+# OS
+.DS_Store
+Thumbs.db
