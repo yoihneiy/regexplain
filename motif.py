@@ -1,23 +1,20 @@
-"""The GATA1 motif, and the two checks that gate the Tier 0 simulation.
+"""GATA1 motif and the two checks that must pass before training.
 
-Handout Section 3 is blunt about this: the motif must carry at least 8 bits of
-information content, and a perfect PWM scan (the Bayes-optimal classifier for
-this simulation) must reach AUROC >= 0.9 against the labels. If either check
-fails, the fix is the matrix, not the model architecture.
+Handout Section 3: the motif needs >= 8 bits, and a PWM scan must reach
+AUROC >= 0.9. If either fails, fix the matrix, not the model.
 
-    python motif.py          # prints consensus and information content
+    python motif.py
 """
 import numpy as np
 
 BASES = "ACGT"
 
-# Tier 0 background base composition (handout Section 3): A, C, G, T.
+# Tier 0 background base frequencies: A, C, G, T.
 BACKGROUND = np.array([0.3, 0.2, 0.2, 0.3])
 
-# GATA1 position frequency matrix: 7 positions x 4 bases, ACGT column order.
-# Consensus TGATAAG. Taken verbatim from handout Section 3.
+# GATA1 PFM. 7 positions x 4 bases, ACGT order. Consensus TGATAAG.
 GATA1_PFM = np.array([
-    [0.10, 0.05, 0.05, 0.80],   # T (weak: W = A or T)
+    [0.10, 0.05, 0.05, 0.80],   # T
     [0.03, 0.03, 0.91, 0.03],   # G
     [0.91, 0.03, 0.03, 0.03],   # A
     [0.03, 0.03, 0.03, 0.91],   # T
@@ -30,48 +27,35 @@ MOTIF_WIDTH = GATA1_PFM.shape[0]
 
 
 def information_content(pfm=GATA1_PFM, background=BACKGROUND):
-    """Total information content in bits: sum over the matrix of P*log2(P/bg).
-
-    This is the relative entropy of the motif against the background. High
-    values mean the motif is picky about which bases appear where, which is
-    what makes the classification task learnable.
-    """
+    """Total bits in the motif. More bits = easier to learn."""
     return float(np.sum(pfm * np.log2(pfm / background)))
 
 
 def consensus(pfm=GATA1_PFM):
-    """The single most likely base at each position, as a string."""
+    """Most likely base at each position, as a string."""
     return "".join(BASES[i] for i in pfm.argmax(axis=1))
 
 
 def log_odds_matrix(pfm=GATA1_PFM, background=BACKGROUND):
-    """PFM -> PWM. Converts probabilities into additive log2 scores.
-
-    A window's total score is then just the sum of the per-position entries,
-    which is a log-likelihood ratio: how much more likely this window is under
-    the motif model than under the background model.
-    """
+    """PFM -> PWM. Turns probabilities into scores you can add up."""
     return np.log2(pfm / background)
 
 
 def scan_max_score(seqs, lom=None):
-    """Highest-scoring MOTIF_WIDTH window in each sequence (forward strand).
+    """Best 7 bp window score in each sequence.
 
-    seqs: (n, L) int array with A,C,G,T = 0,1,2,3
-    returns: (n,) float array of best log-odds scores
+    seqs: (n, L) ints, A,C,G,T = 0,1,2,3
+    returns: (n,) best scores
 
-    Forward strand only, which is correct here because the simulation embeds
-    motifs on the forward strand only. Real genomic scanning (FIMO on Tier 1)
-    must check both strands.
+    Forward strand only. The simulation embeds motifs forward only.
     """
     if lom is None:
         lom = log_odds_matrix()
     n, length = seqs.shape
     best = np.full(n, -np.inf)
 
-    # SUBOPTIMAL: an explicit sweep over every window position, and within it a
-    # loop over the 7 motif columns. Correct and easy to read, but it is really
-    # a 1D convolution and could be done in one vectorised shot. See walkthrough.
+    # SUBOPTIMAL: loops over every window. This is a convolution and could be
+    # one vectorised call. It runs twice in the whole project, so it stays.
     for start in range(length - MOTIF_WIDTH + 1):
         window = seqs[:, start:start + MOTIF_WIDTH].astype(int)
         score = np.zeros(n)

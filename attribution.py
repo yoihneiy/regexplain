@@ -1,12 +1,10 @@
-"""The two required xAI methods: ISM and DeepLIFT (handout Section 4).
+"""The two xAI methods: ISM and DeepLIFT (handout Section 4).
 
-Both return the same two things for each sequence, so they can be compared
-directly:
-  * a full (4, L) matrix, one score per base per position, used for the logo
-  * a (L,) per-position importance vector, used for every metric
+Both return the same two things per sequence, so they can be compared:
+  * a (4, L) matrix, one score per base per position, used for the logo
+  * an (L,) per-position score, used for every metric
 
-CONVENTION: higher = more important. For ISM that means "disrupting this
-position costs the model the most probability".
+Higher = more important.
 """
 import numpy as np
 import torch
@@ -17,7 +15,7 @@ from tier1_loader import onehot
 
 
 def predict(net, X, batch_size=1024):
-    """Predicted probabilities for a (n, 4, L) float32 array or tensor."""
+    """Predicted probabilities for a (n, 4, L) array or tensor."""
     if isinstance(X, np.ndarray):
         X = torch.from_numpy(X)
     net.eval()
@@ -28,59 +26,45 @@ def predict(net, X, batch_size=1024):
     return torch.cat(chunks).numpy()
 
 
-# --------------------------------------------------------------------------
-# In-silico mutagenesis
-# --------------------------------------------------------------------------
-
 def ism(net, seqs, batch_size=1024):
-    """Exhaustive single-substitution scan.
+    """Try every single-base change and see how much the prediction moves.
 
     Returns (deltas, importance):
-      deltas     (n, 4, L) change in predicted probability, p(mutant) - p(original)
-      importance (n, L)    mean probability LOST over the 3 alternative bases
+      deltas     (n, 4, L) change in probability, p(mutant) - p(original)
+      importance (n, L)    mean probability lost over the 3 other bases
     """
     n, L = seqs.shape
     deltas = np.zeros((n, 4, L), dtype=np.float32)
     p_orig = predict(net, onehot(seqs))
 
-    # SUBOPTIMAL: one sequence at a time. All n*4*L mutants could be batched
-    # together, but at n=200 that is 80,800 sequences held in memory at once.
-    # Per-sequence keeps peak memory at 404 rows. See walkthrough.
+    # SUBOPTIMAL: one sequence at a time. Batching all n*4*L mutants would be
+    # faster but would hold 80,800 sequences in memory at once.
     for i in range(n):
-        # Build every single-base variant: variants[b, p] is the sequence with
-        # position p forced to base b.
+        # variants[b, p] = the sequence with position p changed to base b.
         variants = np.tile(seqs[i], (4, L, 1))
         variants[:, np.arange(L), np.arange(L)] = np.arange(4)[:, None]
 
-        # SUBOPTIMAL: this includes the 101 "variants" that re-write a position
-        # with the base already there, so 25% of the forward passes are
-        # recomputing p_orig. The handout's 3L budget skips them.
+        # SUBOPTIMAL: this includes 101 "changes" that put back the base
+        # already there, so 25% of forward passes just recompute p_orig.
         probs = predict(net, onehot(variants.reshape(4 * L, L)), batch_size)
         deltas[i] = probs.reshape(4, L) - p_orig[i]
 
-    # Importance: average probability lost across the three real substitutions.
-    # The wild-type entry is zero by construction, so summing over all four and
-    # dividing by three gives exactly the mean over the alternatives.
+    # The wild-type entry is 0 by construction, so summing all four and
+    # dividing by three gives the mean over the three real substitutions.
     importance = -deltas.sum(axis=1) / 3.0
     return deltas, importance
 
 
-# --------------------------------------------------------------------------
-# DeepLIFT
-# --------------------------------------------------------------------------
-
 def deeplift(net, seqs, reference="shuffle", rng=None, n_refs=10):
-    """DeepLIFT attributions via Captum's Rescale rule.
+    """DeepLIFT attributions from Captum.
 
     reference:
-      "shuffle" average the attributions over n_refs dinucleotide shuffles
-                of the sequence itself (the field standard)
-      "uniform" a single flat 0.25 baseline (the comparison the handout asks
-                for in Section 4's reference-sensitivity check)
+      "shuffle" average over n_refs dinucleotide shuffles of the sequence
+      "uniform" one flat 0.25 baseline, for the sensitivity check
 
     Returns (attrs, importance):
       attrs      (n, 4, L) per-base attribution
-      importance (n, L)    per-position, summed over the 4 channels
+      importance (n, L)    per-position, summed over the 4 bases
     """
     net.eval()
     dl = DeepLift(net)
@@ -89,6 +73,7 @@ def deeplift(net, seqs, reference="shuffle", rng=None, n_refs=10):
 
     X = torch.from_numpy(onehot(seqs))
 
+    # SUBOPTIMAL: one sequence at a time, same reason as above.
     for i in range(n):
         if reference == "uniform":
             baselines = torch.full((1, 4, L), 0.25)
@@ -96,16 +81,15 @@ def deeplift(net, seqs, reference="shuffle", rng=None, n_refs=10):
         elif reference == "shuffle":
             refs = np.stack([dinuc_shuffle(seqs[i], rng) for _ in range(n_refs)])
             baselines = torch.from_numpy(onehot(refs))
-            # Repeat the input so each row pairs with its own baseline; Captum
-            # then returns n_refs attributions that we average.
+            # Repeat the input so each copy pairs with its own baseline.
             inputs = X[i:i + 1].repeat(n_refs, 1, 1)
         else:
             raise ValueError(f"unknown reference {reference!r}")
 
-        # target=0 because the model has a single output column.
+        # target=0 because the model has one output column.
         a = dl.attribute(inputs, baselines=baselines, target=0)
         attrs[i] = a.detach().numpy().mean(axis=0)
 
-    # Summing over the base axis collapses "which base contributed" into
-    # "how much did this position matter", which is what every metric needs.
+    # Summing over bases turns "which base mattered" into "did this position
+    # matter", which is what the metrics need.
     return attrs, attrs.sum(axis=1)

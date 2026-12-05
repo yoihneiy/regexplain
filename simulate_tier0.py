@@ -1,16 +1,12 @@
-"""Generate the Tier 0 simulated dataset (handout Section 3).
+"""Make the Tier 0 dataset (handout Section 3).
 
-101 bp background sequences; half of them get 1-3 non-overlapping GATA1
-instances embedded at random positions. The embedded-position mask is saved
-alongside, and that mask is the ground truth for E2's motif AUPRC.
-
-The handout requires this to be a script, not a committed data file:
+101 bp random sequences. Half get 1-3 GATA1 motifs pasted in at random spots.
+We save which positions were overwritten; that mask is the ground truth for E2.
 
     python simulate_tier0.py --seed 0 --out data/tier0_seed0.npz
     python simulate_tier0.py --seed 1 --out data/tier0_seed1.npz
 
-Seed 1 is an independently simulated dataset used to train the second model,
-which is what makes E3's transferability metric possible (Section 2).
+Seed 1 trains the second model, used for the transferability metric.
 """
 import argparse
 import os
@@ -23,46 +19,40 @@ from motif import (BACKGROUND, GATA1_PFM, MOTIF_WIDTH, consensus,
 
 
 def sample_motif_instance(rng):
-    """Draw one realisation of the motif from the PFM.
-
-    Each position is sampled independently from its own column, so instances
-    are fuzzy: the consensus TGATAAG is the most likely draw, not the only one.
-    """
-    # SUBOPTIMAL: one rng.choice call per column, 7 calls per instance.
+    """Draw one fuzzy copy of the motif from the PFM."""
+    # SUBOPTIMAL: one rng.choice call per column, 7 per instance.
     return np.array([rng.choice(4, p=GATA1_PFM[j]) for j in range(MOTIF_WIDTH)],
                     dtype=np.int8)
 
 
 def choose_positions(rng, length, n_instances, width, max_attempts=100):
-    """Pick n_instances non-overlapping start positions by rejection sampling."""
+    """Pick non-overlapping start positions by guessing and retrying."""
     starts = []
     for _ in range(max_attempts):
         if len(starts) == n_instances:
             break
         s = int(rng.integers(0, length - width + 1))
-        # SUBOPTIMAL: linear scan over accepted starts. Fine for <= 3 of them.
+        # SUBOPTIMAL: linear scan over accepted starts. Fine for <= 3.
         if all(abs(s - t) >= width for t in starts):
             starts.append(s)
     return sorted(starts)
 
 
 def simulate(n=10000, length=101, seed=0, max_instances=3):
-    """Return (seqs, y, mask) for n simulated sequences.
+    """Return (seqs, y, mask).
 
     seqs: (n, length) int8, A,C,G,T = 0,1,2,3
-    y:    (n,) float32, 1.0 if any motif instance was embedded
-    mask: (n, length) bool, True at every embedded motif nucleotide
+    y:    (n,) float32, 1.0 if a motif was pasted in
+    mask: (n, length) bool, True on every motif nucleotide
     """
     rng = np.random.default_rng(seed)
 
-    # Background: every position drawn independently from BACKGROUND.
     seqs = rng.choice(4, size=(n, length), p=BACKGROUND).astype(np.int8)
     y = np.zeros(n, dtype=np.float32)
     mask = np.zeros((n, length), dtype=bool)
     y[:n // 2] = 1.0
 
-    # SUBOPTIMAL: a Python loop over all n sequences. ~10k iterations, each
-    # doing a handful of small numpy calls. Takes a couple of seconds.
+    # SUBOPTIMAL: Python loop over all n sequences. Takes a couple of seconds.
     for i in range(n):
         if y[i] == 0.0:
             continue
@@ -71,17 +61,15 @@ def simulate(n=10000, length=101, seed=0, max_instances=3):
             seqs[i, start:start + MOTIF_WIDTH] = sample_motif_instance(rng)
             mask[i, start:start + MOTIF_WIDTH] = True
 
-    # Shuffle so positives are not all at the front.
-    perm = rng.permutation(n)
+    perm = rng.permutation(n)        # so positives are not all at the front
     return seqs[perm], y[perm], mask[perm]
 
 
 def make_splits(n, rng, fractions=(0.7, 0.15, 0.15)):
-    """Random train/val/test assignment.
+    """Random train/val/test split.
 
-    A random split is legitimate here and ONLY here: Tier 0 sequences are
-    independent draws, so there is nothing to leak between them. Tier 1 is the
-    opposite case and its chromosome-held-out splits must never be re-split.
+    Random is fine here because simulated sequences are independent.
+    Tier 1 is different: its splits are by chromosome and must not be redone.
     """
     idx = rng.permutation(n)
     n_train = int(fractions[0] * n)
@@ -101,7 +89,7 @@ def main():
     ap.add_argument("--out", default="data/tier0_seed0.npz")
     args = ap.parse_args()
 
-    # GATE 1: information content. Refuse to generate a degenerate motif.
+    # Gate 1: is the motif strong enough to learn?
     ic = information_content()
     print(f"motif consensus       {consensus()}  ({MOTIF_WIDTH} bp)")
     print(f"information content   {ic:.2f} bits", end="  ")
@@ -112,10 +100,8 @@ def main():
     seqs, y, mask = simulate(args.n, args.length, args.seed)
     split = make_splits(len(y), np.random.default_rng(args.seed + 1000))
 
-    # GATE 2: the Bayes-optimal ceiling. Score every window with the log-odds
-    # matrix, take the per-sequence max, and check it separates the labels.
-    # This is the best any classifier could do, so if it is low the task is
-    # broken and no amount of training will rescue it.
+    # Gate 2: best score any classifier could get. If this is low, the task
+    # is broken and training will not help.
     ceiling = roc_auc_score(y, scan_max_score(seqs))
     print(f"PWM-scan ceiling      AUROC {ceiling:.3f}", end="  ")
     if ceiling < 0.9:

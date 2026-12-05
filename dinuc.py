@@ -1,25 +1,18 @@
-"""Dinucleotide-preserving shuffle (Altschul & Erikson 1985).
+"""Shuffle a sequence but keep every dinucleotide count the same.
 
-Needed in two places by handout Section 4 and 5:
-  * the DeepLIFT reference, which is the average of 10 shuffles of the input
-  * the deletion curve, which replaces positions with "shuffled background"
+Used twice: as the DeepLIFT reference, and as the "shuffled background" in
+the deletion curve.
 
-WHY NOT JUST PERMUTE THE SEQUENCE? A plain shuffle preserves the count of each
-single base but destroys dinucleotide frequencies, and DNA has strong
-dinucleotide structure (CpG especially). A baseline that differs from the real
-sequence in composition would let the model notice the difference in
-composition rather than the absence of the motif, and the attribution would be
-measuring the wrong thing. This is the same reasoning that makes the Tier 1
-negatives dinucleotide shuffles rather than random sequence.
+Why not a plain shuffle? A plain shuffle keeps single base counts but breaks
+dinucleotide frequencies, and DNA has strong dinucleotide structure. A
+baseline with different composition would let the model react to composition
+instead of to the missing motif, so we would measure the wrong thing.
 
-THE ALGORITHM. Treat the sequence as a walk through a 4-vertex multigraph:
-every dinucleotide is a directed edge. Any Eulerian path through that graph
-that starts and ends where the original did spells out a sequence with exactly
-the same dinucleotide counts. So: pick a uniformly random Eulerian path.
-Altschul-Erikson does that by choosing a random last-exit edge per vertex,
-checking those form a tree rooted at the final vertex, and shuffling the rest.
+How it works: treat the sequence as a walk through a 4-node graph where every
+dinucleotide is an edge. Any Eulerian path with the same start and end spells
+a sequence with the same dinucleotide counts, so we pick a random one.
 
-    python dinuc.py      # self-test: counts preserved, sequence changed
+    python dinuc.py      # self-test
 """
 from collections import defaultdict
 
@@ -27,7 +20,7 @@ import numpy as np
 
 
 def _forms_tree(last_edge, root):
-    """True if following last_edge from every vertex reaches root without looping."""
+    """True if following last_edge from every node reaches root."""
     for start in last_edge:
         seen = set()
         v = start
@@ -40,14 +33,14 @@ def _forms_tree(last_edge, root):
 
 
 def _random_edge_order(edges, root, rng, max_attempts=100):
-    """Order each vertex's out-edges so that a valid Eulerian path exists."""
+    """Order each node's out-edges so a valid Eulerian path exists."""
     for _ in range(max_attempts):
-        # Pick, for every vertex except the final one, which out-edge is used last.
+        # Pick which out-edge each node uses last.
         last_edge = {v: outs[int(rng.integers(len(outs)))]
                      for v, outs in edges.items() if v != root and outs}
 
-        # SUBOPTIMAL: reject-and-retry. The tree condition fails fairly often
-        # on 4 vertices, so this can loop several times. See walkthrough.
+        # SUBOPTIMAL: guess and retry. Wilson's algorithm would sample the
+        # tree directly. With only 4 nodes, retrying is cheap.
         if not _forms_tree(last_edge, root):
             continue
 
@@ -63,10 +56,10 @@ def _random_edge_order(edges, root, rng, max_attempts=100):
 
 
 def dinuc_shuffle(seq, rng):
-    """Shuffle a sequence preserving every dinucleotide count.
+    """Shuffle a sequence, keeping dinucleotide counts.
 
     seq: 1D int array, A,C,G,T = 0,1,2,3
-    returns: a new 1D int8 array of the same length
+    returns: new 1D int8 array, same length
     """
     seq = np.asarray(seq)
     n = len(seq)
@@ -79,7 +72,7 @@ def dinuc_shuffle(seq, rng):
 
     ordered = _random_edge_order(edges, int(seq[-1]), rng)
     if ordered is None:
-        return seq.astype(np.int8).copy()    # give up; return the original
+        return seq.astype(np.int8).copy()    # give up, return the original
 
     out = [int(seq[0])]
     used = defaultdict(int)
@@ -93,7 +86,7 @@ def dinuc_shuffle(seq, rng):
 
 
 def dinuc_counts(seq):
-    """16-vector of dinucleotide counts, for verification."""
+    """16 dinucleotide counts. Used to check the shuffle is correct."""
     seq = np.asarray(seq).astype(int)
     counts = np.zeros(16, dtype=int)
     np.add.at(counts, seq[:-1] * 4 + seq[1:], 1)
@@ -101,7 +94,7 @@ def dinuc_counts(seq):
 
 
 def shuffled_reference(seq, rng, n_refs=10):
-    """(n_refs, len) array of independent shuffles. The DeepLIFT reference."""
+    """(n_refs, len) array of shuffles. The DeepLIFT reference."""
     return np.stack([dinuc_shuffle(seq, rng) for _ in range(n_refs)])
 
 

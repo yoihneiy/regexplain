@@ -1,11 +1,10 @@
-"""Train the CNN and report E1 metrics (handout Section 5, E1).
+"""Train the CNN and report E1 numbers.
 
     python train.py --data data/tier0_seed0.npz --seed 0 --out checkpoints/tier0_seed0.pt
     python train.py --data data/tier0_seed1.npz --seed 1 --out checkpoints/tier0_seed1.pt
 
-Reference run targets (handout Section 7.4): Tier 0 test AUROC ~0.95,
-AUPRC ~0.96. If you are below 0.85, check the motif's information content
-before touching the architecture.
+Handout Section 7.4 expects test AUROC around 0.95. Below 0.85, check the
+motif's information content before changing the architecture.
 """
 import argparse
 import json
@@ -18,19 +17,18 @@ import torch.nn as nn
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from model import DeepBindCNN, count_parameters
-from tier1_loader import onehot   # reuse the supplied helper; ACGT channel order
+from tier1_loader import onehot   # supplied helper, ACGT channel order
 
 
 def load_tier0(path):
-    """Read a tier0 npz into {split: (X_onehot_tensor, y_array)}."""
+    """Read an npz into {split: (one-hot tensor, labels)}."""
     d = np.load(path, allow_pickle=False)
     seqs, y, split = d["seqs"], d["y"], d["split"]
     out = {}
     for name in ("train", "val", "test"):
         m = split == name
-        # SUBOPTIMAL: one-hot the entire split up front and hold it in memory.
-        # 10k x 4 x 101 float32 is ~16 MB so this is fine here, but it is 32x
-        # the memory of the int8 original. See walkthrough.
+        # SUBOPTIMAL: one-hots the whole split now and keeps it in memory.
+        # float32 is 32x the size of the int8 original (16 MB here).
         out[name] = (torch.from_numpy(onehot(seqs[m])), y[m])
     return out
 
@@ -73,7 +71,8 @@ def main():
 
     for epoch in range(1, args.epochs + 1):
         net.train()
-        # SUBOPTIMAL: hand-rolled batching by index slicing, no DataLoader.
+        # SUBOPTIMAL: hand-rolled batching, no DataLoader. At this size a
+        # DataLoader's worker overhead would make it slower, not faster.
         order = rng.permutation(len(Xtr))
         total = 0.0
         for i in range(0, len(order), args.batch_size):
@@ -89,7 +88,7 @@ def main():
         print(f"epoch {epoch:2d}  train loss {total / len(order):.4f}  "
               f"val AUROC {val_auroc:.4f}")
 
-        # Keep the best-on-validation weights rather than the last epoch's.
+        # Keep the best epoch's weights, not the last one's.
         if val_auroc > best_val:
             best_val = val_auroc
             best_state = {k: v.clone() for k, v in net.state_dict().items()}

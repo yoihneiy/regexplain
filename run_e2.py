@@ -1,17 +1,15 @@
-"""E2: ISM versus DeepLIFT (handout Section 5, E2 and Section 7.1).
+"""E2: ISM vs DeepLIFT (handout Sections 5 and 7.1).
 
-Runs both attribution methods on the same test sequences and reports the five
-things E2 asks for:
-  1. ground-truth recovery  per-nucleotide AUPRC against the embedded mask
-  2. agreement              per-sequence Spearman, as a distribution
-  3. deletion curve         with a random-position control
-  4. reference sensitivity  shuffled vs uniform DeepLIFT baseline
-  5. one logo figure        of a randomly chosen bound sequence
+Runs both methods on the same sequences and reports:
+  1. motif AUPRC        how well |attribution| matches the true motif mask
+  2. agreement          per-sequence Spearman between the two methods
+  3. deletion curve     with a random-position control
+  4. reference check    shuffled vs uniform DeepLIFT baseline
+  5. one logo figure    of a randomly picked bound sequence
 
     python run_e2.py --data data/tier0_seed0.npz --ckpt checkpoints/tier0_seed0.pt
 
-Reference run (handout 7.4): ISM AUPRC 0.47, DeepLIFT 0.68, random 0.14;
-deletion AUC 0.35 / 0.40 / 0.62; Spearman 0.57 (IQR 0.47-0.65).
+Handout 7.4 reference: ISM AUPRC 0.47, DeepLIFT 0.68, random 0.14.
 """
 import argparse
 import json
@@ -19,7 +17,7 @@ import os
 import time
 
 import matplotlib
-matplotlib.use("Agg")          # no display on a headless run
+matplotlib.use("Agg")          # no screen needed
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -38,9 +36,8 @@ def load_everything(data_path, ckpt_path, n_seqs, seed):
     d = np.load(data_path, allow_pickle=False)
     test = d["split"] == "test"
 
-    # Positives only. The motif mask is all-zero on negatives, so including
-    # them would just pad the AUPRC denominator with trivially correct zeros
-    # and make the number depend on the class balance instead of the method.
+    # Bound sequences only. The mask is all-zero on negatives, so including
+    # them would just pad the score with easy zeros.
     keep = test & (d["y"] == 1.0)
     idx = np.where(keep)[0]
     rng = np.random.default_rng(seed)
@@ -53,21 +50,19 @@ def load_everything(data_path, ckpt_path, n_seqs, seed):
 
 
 def deletion_curve(net, seqs, importance, rng, fractions, random_order=False):
-    """Mean predicted probability as top-scoring positions are destroyed.
+    """Destroy the top-scoring positions and watch the prediction fall.
 
-    Positions are replaced with the corresponding base from a dinucleotide
-    shuffle of the same sequence, so base composition is preserved and only
-    the arrangement is destroyed. A good attribution method puts the positions
-    that matter first, so its curve falls fastest: LOWER area is better.
+    Positions are replaced with bases from a shuffle of the same sequence, so
+    composition stays the same. A good method ranks the important positions
+    first, so its curve drops fastest. Lower area is better.
     """
     n, L = seqs.shape
     means = []
     for frac in fractions:
         k = int(round(frac * L))
         mutated = seqs.copy()
-        # SUBOPTIMAL: re-shuffles the background for every value of k rather
-        # than once per sequence. More RNG churn, but it keeps each point on
-        # the curve independent. See walkthrough.
+        # SUBOPTIMAL: makes a new shuffle for every k instead of one per
+        # sequence. Keeps each point independent, costs 11x the shuffling.
         for i in range(n):
             if k == 0:
                 continue
@@ -81,7 +76,7 @@ def deletion_curve(net, seqs, importance, rng, fractions, random_order=False):
 
 
 def pooled_auprc(importance, mask):
-    """Per-nucleotide AUPRC of |attribution| against the ground-truth mask."""
+    """AUPRC of |attribution| against the true motif mask."""
     return float(average_precision_score(mask.ravel(), np.abs(importance).ravel()))
 
 
@@ -96,11 +91,11 @@ def iqr_line(name, values):
 
 
 def logo_figure(seq, attrs, mask, path, title):
-    """Sequence logo with letter heights scaled by attribution."""
+    """Sequence logo with letter heights set by attribution."""
     import logomaker
     import pandas as pd
 
-    # Show only the attribution of the base actually present: attrs * one-hot.
+    # Only show the base actually present: attrs * one-hot.
     oh = onehot(seq[None, :])[0]
     heights = (attrs * oh).T                       # (L, 4)
     df = pd.DataFrame(heights, columns=list(BASES))
@@ -111,7 +106,7 @@ def logo_figure(seq, attrs, mask, path, title):
     ax.set_ylabel("DeepLIFT")
     ax.set_title(title, fontsize=10)
 
-    # Mark the true embedded motif locations underneath.
+    # Red bars underneath show where motifs really were.
     ymin = ax.get_ylim()[0]
     runs, start = [], None
     for p, m in enumerate(np.append(mask, False)):
@@ -161,7 +156,7 @@ def main():
 
     _, dl_uni_imp = deeplift(net, seqs, "uniform")
 
-    # ---- 1. ground-truth recovery -------------------------------------
+    # 1. ground-truth recovery
     random_imp = rng.standard_normal(size=(n, L))
     auprc = {
         "ism": pooled_auprc(ism_imp, mask),
@@ -170,10 +165,10 @@ def main():
         "random": pooled_auprc(random_imp, mask),
     }
 
-    # ---- 2. agreement --------------------------------------------------
+    # 2. agreement
     agree = per_sequence_spearman(ism_imp, dl_imp)
 
-    # ---- 3. deletion curves -------------------------------------------
+    # 3. deletion curves
     fractions = np.arange(0, 0.55, 0.05)
     curves = {
         "ism": deletion_curve(net, seqs, ism_imp, rng, fractions),
@@ -181,14 +176,13 @@ def main():
         "random": deletion_curve(net, seqs, ism_imp, rng, fractions,
                                  random_order=True),
     }
-    # Normalised area: mean probability across the sweep. Lower is better.
+    # Area under the curve, normalised. Lower is better.
     del_auc = {k: float(np.trapezoid(v, fractions) / (fractions[-1] - fractions[0]))
                for k, v in curves.items()}
 
-    # ---- 4. reference sensitivity --------------------------------------
+    # 4. reference sensitivity
     ref_sens = per_sequence_spearman(dl_imp, dl_uni_imp)
 
-    # ---- report --------------------------------------------------------
     print(f"{'':28s} {'ISM':>8s} {'DeepLIFT':>10s} {'random':>8s}")
     print(f"{'motif AUPRC':28s} {auprc['ism']:8.3f} "
           f"{auprc['deeplift_shuffled_ref']:10.3f} {auprc['random']:8.3f}")
@@ -202,7 +196,6 @@ def main():
           f"{auprc['deeplift_uniform_ref']:.3f}  "
           f"(shuffled: {auprc['deeplift_shuffled_ref']:.3f})")
 
-    # ---- figures -------------------------------------------------------
     fig, ax = plt.subplots(figsize=(5.5, 4))
     for key, label in [("ism", "ISM"), ("deeplift", "DeepLIFT"),
                        ("random", "random control")]:
@@ -217,7 +210,7 @@ def main():
     fig.savefig(f"{args.figures}/e2_deletion_curve.png", dpi=150)
     plt.close(fig)
 
-    # Randomly chosen, NOT cherry-picked (handout Section 12).
+    # Picked at random, not cherry-picked (handout Section 12).
     pick = int(rng.integers(n))
     logo_figure(seqs[pick], dl_attrs[pick], mask[pick],
                 f"{args.figures}/e2_logo_example.png",
