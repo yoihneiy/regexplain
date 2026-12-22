@@ -10,9 +10,27 @@
 \usepackage{fancyvrb}
 \usepackage{multirow}
 \usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
 
 \graphicspath{{../figures/}{figures/}{./}}
-\captionsetup{font=small}
+\captionsetup{font=small,skip=4pt}
+
+% Tighten whitespace to fit the 8-page limit. Body font and margins are
+% untouched; only the air around headings, floats and captions shrinks.
+\titlespacing*{\section}{0pt}{7pt plus 2pt minus 2pt}{3pt}
+\titlespacing*{\subsection}{0pt}{6pt plus 2pt minus 2pt}{2pt}
+\titlespacing*{\paragraph}{0pt}{4pt plus 1pt minus 1pt}{6pt}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\intextsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{8pt plus 2pt minus 2pt}
+\setlength{\abovecaptionskip}{4pt}
+\setlength{\belowcaptionskip}{0pt}
+% Let floats fill more of a page before LaTeX spills them, which is what
+% left the gaps around Figure 1 and Table 1.
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.8}
 
 % Marks a number that is not in yet. Search for TBD before submitting.
 \newcommand{\TBD}[1]{\textbf{[TBD#1]}}
@@ -44,10 +62,11 @@ that built the real motif ranged from 65\% for DiCE-gradient down to 6\% for
 greedy, which was also by far the sparsest method at a median of 2 edits.
 Greedy's edits overlap the top ISM positions better than any other method,
 0.72 against a random control of 0.10, and restricting greedy to the top 5 ISM
-positions alone still flips 90\% of queries. The attribution method and the
-counterfactual method agree closely and both are wrong about the biology 94\%
-of the time, so agreement between two explanation methods is not evidence that
-either one is correct.
+positions alone still flips 90\% of queries. So the attribution method and the
+counterfactual method agree closely with each other, while 94\% of greedy's
+outputs fail to build a motif that an external scanner will call significant.
+Agreement between two explanation methods is not evidence that either one is
+right about the biology.
 \end{abstract}
 
 \section{Introduction and motivation}
@@ -55,29 +74,25 @@ either one is correct.
 Transcription factors read the genome through short sequence motifs, and a
 single substitution inside a motif can abolish binding. Convolutional networks
 in the style of DeepBind \cite{deepbind} and Basset \cite{basset} predict
-binding from sequence accurately but learn the regulatory code as a black box.
-The harder question is whether they are accurate for the right reason, and
-whether the tools we use to explain them tell us the truth. On real data there
+binding accurately but learn the regulatory code as a black box. The harder
+question is whether they are accurate for the right reason. On real data there
 is no answer key, so if an explanation method is wrong nothing in the normal
-workflow catches it. This project builds a dataset where the answer is known
-in advance: we generate random DNA, plant the GATA1 motif in positives only,
-and record the position of every copy, so any explanation can be scored
-against ground truth.
+workflow catches it. We therefore build a dataset where the answer is known in
+advance: random DNA with the GATA1 motif planted in positives only and every
+copy's position recorded, so any explanation can be scored against truth.
 
-We study two families. Attribution methods (xAI) answer ``which letters pushed
-the prediction up or down?'' and return a score per position. Counterfactual
-methods (cAI) answer ``what would I change to flip this prediction?'' and
-return an edited sequence \cite{dice}. The counterfactual question is the more
-interesting one for biology, because the edited sequence is a concrete
-prediction that could be tested in a lab. It is also the one that fails
-invisibly. A counterfactual method only has to make the model change its mind;
-it does not have to make the sequence biologically sensible. If the model has
-a weakness the method will find it and use it, and the output still looks like
-a valid answer. We therefore check every counterfactual with FIMO
-\cite{fimo}, a motif scanner that uses the published matrix and never sees the
-network. E1 characterizes the model, E2 compares the attribution methods, E3
-compares the counterfactual methods, and E4 asks whether the two families
-agree.
+We study two families: attribution methods (xAI), which score each position
+for how much it pushed the prediction, and counterfactual methods (cAI), which
+return an edited sequence that flips it \cite{dice}. The counterfactual is the
+more interesting output for biology, because it is a concrete prediction a lab
+could test, and it is also the one that fails invisibly. A counterfactual only
+has to change the model's mind; nothing requires the sequence to be
+biologically sensible, so if the model has a weakness the search will find it
+and the output will still look like a valid answer. We therefore check every
+counterfactual with FIMO \cite{fimo}, a scanner that uses the published matrix
+and never sees the network. E1 characterizes the model, E2 compares the
+attribution methods, E3 the counterfactual methods, and E4 asks whether the two
+families agree.
 
 \section{Data and model}
 
@@ -98,23 +113,33 @@ invalidates the project. If negatives differ in base composition from
 positives, the model reaches a very high AUROC by counting G and C, and every
 counterfactual becomes a GC-raising artifact instead of a motif. We draw
 positives and negatives from the identical background process and add the
-motif only to positives, so composition is matched by construction and motif
-content is the only systematic difference between classes. Two results say
-this worked: our test AUROC is 0.931 rather than the 0.99 a GC shortcut
-produces, and the mean GC change across all E3 counterfactuals is between
-$-0.001$ and $-0.011$, essentially zero. The supplied Tier 1 data solves the
-same problem differently, using dinucleotide-preserving shuffles of the real
-positives, which hold GC and CpG fixed to six decimals while destroying motif
-syntax. Both designs exist for one reason: the negatives must differ from the
-positives in motif content and nothing else.
+motif only to positives. That matches the background but it does not match
+composition exactly, and it is worth being precise about why. GATA1 is GC-poor
+relative to our background, 31.4\% against 40.0\% expected, so planting it
+drags a positive's GC down slightly. Measured on all 10,000 sequences, mean GC
+is 38.77\% in positives against 39.96\% in negatives, a gap of 1.2 percentage
+points ($d=-0.25$). The residual is therefore real but small and in the
+\emph{opposite} direction to the usual GC shortcut. To check it is not what the
+model uses we scored a GC-only classifier: AUROC 0.570, against 0.931 for the
+CNN. GC alone carries a little signal and the CNN is clearly not relying on it.
+The mean GC change across all E3 counterfactuals, between $-0.001$ and
+$-0.011$, says the same thing from the other end. The supplied Tier 1 data
+solves the problem differently, using dinucleotide-preserving shuffles of the
+real positives, which hold GC and CpG fixed to six decimals while destroying
+motif syntax. That is the stricter design; ours matches the generating process
+rather than the realized composition.
 
 \paragraph{Gates and splits.}
 The simulation refuses to write data unless the motif carries at least 8 bits
 of information against the background (ours has 8.54) and a plain position
-weight matrix scan reaches AUROC 0.9. The second gate matters more: it proves
-the signal is learnable without a network, so a later CNN failure is a model
-problem, not a data problem. The dataset is 10,000 sequences split 7,000 /
-1,500 / 1,500, 48.8\% positive in test, with 6.90\% of nucleotides in a motif.
+weight matrix scan reaches AUROC 0.9 (ours reaches 0.947). The second gate
+matters more: it proves the signal is learnable without a network, so a later
+CNN failure is a model problem, not a data problem. It also sets the bar the
+CNN must clear, and at 0.931 the CNN does not beat a plain PWM scan on this
+task, which is what we should expect when the generator is a PWM. The dataset
+is 10,000 sequences split 7,000 / 1,500 / 1,500, 48.8\% positive in test, with
+6.90\% of nucleotides in a motif. Planted copies are placed by rejection
+sampling so they never overlap each other.
 A random split is safe here only because every sequence is an independent draw
 from the generator, so there are no repeats or shared regions to leak through.
 Real genomes have repeats and paralogs, which is why the supplied Tier 1
@@ -175,12 +200,18 @@ to be the first, second, third or fourth best opening move. Its diversity is
 therefore low by construction.
 
 \paragraph{E4 definitions.}
-Overlap is precision@$k$ and recall@$k$ of the edited positions against the
-top-$k$ attribution positions, always beside a random control drawing $k$
-positions from the same window. Precision is normalized by
-$\min(|\text{edits}|,k)$, not by $k$: dividing by $k$ caps a 2-edit
-counterfactual at $2/k$ however well placed its edits are, penalizing a method
-for being sparse. Necessity and sufficiency follow Vlontzou et al.
+Let $E$ be the edited positions and $T_k$ the top-$k$ attribution positions.
+We report $|E \cap T_k| / \min(|E|,k)$, which we call \emph{normalized
+overlap}, and recall $|E \cap T_k| / |E|$, always beside a random control
+drawing $k$ positions from the same window. The $\min(|E|,k)$ denominator is
+not conventional precision@$k$, which divides by $k$; we use it because
+dividing by $k$ caps a 2-edit counterfactual at $2/k$ however well placed its
+edits are, penalizing a method for being sparse, and sparsity is exactly the
+axis we are trying to separate from correctness. It is also the only
+normalization under which the handout's reference run is reproducible: that
+run reports 0.83 for greedy at $k=5$ \cite{handout}, which conventional
+precision@5 cannot exceed $2/5$ for a 2-edit method. Under $\min(|E|,k)$ a
+sparse method is scored on where its few edits land, which is the question. Necessity and sufficiency follow Vlontzou et al.
 \cite{vlontzou}, adapted from features to positions, and both re-run the
 counterfactual search under a constraint rather than editing an existing
 answer. \textbf{Necessity} of a set $S$ lets only $S$ change and reports the
@@ -213,8 +244,9 @@ matrix. Matches numbered 44 at $r\geq0.5$, 23 at $r\geq0.75$, 15 at
 $r\geq0.9$ and 9 at $r\geq0.99$, best $r=0.999$. Stated plainly, layer 1
 recovered the motif almost exactly and did so nine times over. The four best
 (Figure~\ref{fig:e1}, right) spell TGATAAG with flanks flat near 0 bits, so
-the filters learned the motif and not an artifact of the generator. This
-justifies everything afterwards: had layer 1 not recovered the motif, the rest
+these filters learned the motif rather than a flanking artifact. That is a
+claim about layer 1 only: a filter logo cannot rule out a shortcut assembled
+in a later layer. This justifies everything afterwards: had layer 1 not recovered the motif, the rest
 of the report would describe a broken model. Two further points. Nine filters
 are near duplicates differing only in offset, so the network spent much of its
 capacity on redundant copies of one pattern. And all 23 matches are on the
@@ -234,8 +266,8 @@ data has both, making this a Tier 0 artifact.
 \end{minipage}
 \caption{Left: calibration on the test set; the dashed line is perfect
 calibration. Right: the four first-layer filters matching GATA1 best, as
-information content logos. Flat flanks mean these filters learned the motif
-and nothing else.}
+information content logos. Flat flanks mean these filters respond to the motif
+rather than to its surroundings.}
 \label{fig:e1}
 \end{figure}
 
@@ -323,7 +355,6 @@ the motif AUPRC any method can reach.
 Metric & DiCE-gradient & DiCE-genetic & Greedy & Reference run \\
 \midrule
 \% valid CFs, unique and in target class & 100 & 100 & 86.7 & 100 / 100 / 100 \\
-\% in target class only & 100 & 100 & 100 & --- \\
 Sparsity, median edits (IQR) & 8 (6--10) & 25 (24--26) & \textbf{2 (1--2)} & 7 / 26 / 2 \\
 Normalized Hamming $d_H/L$ & 0.079 & 0.248 & 0.020 & --- \\
 Proximity $1-d_H/L$ & 0.921 & 0.753 & \textbf{0.980} & --- \\
@@ -361,7 +392,12 @@ opposite directions. Note too that the gradient method's median counterfactual
 uses 8 edits against a 7 base pair motif: it is not finding the cheapest way
 to fool the model, it is writing the motif.
 
-Motif creation is a strict test here. GATA1 is 7 base pairs, so at $p<10^{-4}$
+The denominator matters, so we state it: motif creation is computed over the
+116 of 120 counterfactuals whose \emph{original} sequence carried no FIMO hit,
+since only those can create one. Duplicates are kept in that count and in
+sparsity, diversity, overlap and transferability; only the validity column
+removes them. Motif creation is a strict test here. GATA1 is 7 base pairs, so
+at $p<10^{-4}$
 only the exact consensus TGATAAG scores a hit, and every hit we saw scored
 12.716 with $p=6.1\times10^{-5}$. One base off and there is no hit, making the
 metric pass-or-fail rather than graded. We applied no Benjamini--Hochberg
@@ -474,9 +510,11 @@ Sufficiency is 0\% in every configuration we measured, for all three
 methods. The agreement is expected rather than surprising: necessity asks
 whether a valid counterfactual exists anywhere inside five positions, which
 is a small enough space that any competent search finds the answer, so the
-number is a property of the model and the attribution ranking rather than of
-the counterfactual method. That is itself the useful reading, because it
-means the 90 to 93\% figure is telling us about the model, not about DiCE.
+number mostly reflects the model and the attribution ranking rather than the
+counterfactual method. We say mostly because all three searches are
+heuristic: a search that fails is evidence that no counterfactual exists
+inside $S$, not proof, and the 10\% greedy misses may be search failures
+rather than genuinely blocked queries. Necessity is therefore a lower bound.
 
 \paragraph{ISM beats DeepLIFT here, reversing E2.}
 ISM predicts where the edits land better than DeepLIFT for every method and
@@ -492,24 +530,28 @@ counterfactual methods do.
 
 \section{Discussion and limitations}
 
-The three counterfactual methods are nearly indistinguishable on the standard
-metrics and very different on the one metric that uses outside information.
-All three flip every query, all three transfer between 82\% and 97\%, and
-sparsity, proximity and speed all rank greedy first. Only the FIMO check
-separates them, by a factor of eleven.
+Greedy is the result we would highlight. Every check that consults only the
+model ranks it first: sparsest, fastest, highest edit--attribution overlap
+(0.72 against a control of 0.10), and still flipping 90\% of queries when
+restricted to the five positions ISM calls most important. All three methods
+flip every query and transfer between 82\% and 97\%, so nothing internal would
+have warned us. Yet greedy builds the motif 6\% of the time, eleven times less
+often than the gradient method. Figure~\ref{fig:align} shows how: one base
+change produces GGATAAG, the model treats that as binding, FIMO does not count
+it. The model responds to a 6 out of 7 match, ISM faithfully reports that it
+does, and greedy faithfully exploits it. Nothing in that chain is broken, and
+yet the output fails the external check.
 
-Greedy is the result we would highlight. It has the \emph{highest}
-edit--attribution overlap of the three methods, 0.72 against a control of
-0.10, and restricting it to the five positions ISM calls most important still
-flips 90\% of queries. By every internal consistency check available, the
-attribution method and the counterfactual method agree with each other more
-closely for greedy than for either DiCE method. And greedy builds the real
-motif 6\% of the time. The single-edit example in Figure~\ref{fig:align} shows
-how: one base change produces GGATAAG, the model treats that as binding, FIMO
-does not count it. The model responds to a 6 out of 7 match, ISM faithfully
-reports that it does, and greedy faithfully exploits it. Nothing in that chain
-is broken. Every component does its job correctly and the output is still
-biologically wrong.
+Here we have to be careful about what the external check establishes. A missing
+FIMO hit is not proof that GATA1 would not bind. Binding is probabilistic, our
+own generator emits non-consensus copies, and GGATAAG at 6 of 7 bases may well
+be bound in a cell. Three things need separating: flipping the classifier,
+creating a hit that passes a significance threshold, and actual binding. We
+measure the first two and never the third. The honest statement is that
+greedy's edits agree strongly with ISM while 94\% of them fail to produce a
+significant motif, which shows that agreement between two explanation methods
+does not imply agreement with an external criterion. It does not show that
+greedy's sequences are biologically dead.
 
 The practical conclusion is that agreement between explanation methods is not
 validation, and the more closely two methods agree the more confident a wrong
@@ -534,9 +576,11 @@ our motif creation rates hold against an answer key the model could not have
 seen: on Tier 0 the generating matrix, the training signal and the evaluation
 matrix are one object, so 65\% and 6\% are measured in a closed loop. Only a
 JASPAR CTCF comparison on real peaks \cite{jaspar} breaks that loop, and we
-did not make it. The \emph{ordering} of the three methods survives, because
-all three face the same circular check and the circularity cannot favour one
-over another; the absolute value of any motif creation rate does not.
+did not make it. The \emph{ordering} of the three methods is more robust than the absolute
+rates, since all three are scored by the same circular check, but it is not
+guaranteed to survive: a shared metric can still favour one method's failure
+mode over another's, and nothing here shows the ranking would hold against
+real CTCF peaks.
 
 Smaller limitations: the ground truth mask is noisy, so the E2 motif AUPRC has
 an unmeasured ceiling below 1.0. The simulation plants only the forward strand
@@ -548,12 +592,7 @@ twelve configurations, so our claim that the three counterfactual methods
 agree on necessity rests on three matched comparisons rather than twelve. We studied one motif in one simulated
 setting, and a longer or more degenerate motif would behave differently,
 because the strictness of the FIMO threshold depends heavily on motif length.
-The most valuable next step is running E3 and the motif creation check on Tier
-1 against the real CTCF motif, which removes the circularity above. After that
-we would bootstrap over queries for confidence intervals, and test whether
-adding a motif creation term to the counterfactual objective fixes greedy,
-which would say whether these methods fail because they cannot build motifs or
-only because nothing asks them to.
+
 
 \section*{Contributions}
 
@@ -587,6 +626,11 @@ dinucleotide and codon usage. \emph{Molecular Biology and Evolution}
 2(6):526--538, 1985.
 \bibitem{jaspar} JASPAR: the open-access database of transcription factor
 binding profiles. Release 11, 2026. \url{https://jaspar.elixir.no}
+\bibitem{handout} Li Y. COMP 565 course project handout: RegExplain,
+nucleotide-level attributions and counterfactual sequences. McGill
+University, Fall 2026. Reference-run values in Tables~\ref{tab:e3}
+and~\ref{tab:e4} and the ISM saturation and dense-overlap warnings are taken
+from this document.
 \end{thebibliography}
 
 \end{document}
