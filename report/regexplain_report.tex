@@ -1,0 +1,592 @@
+\documentclass[11pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[margin=2cm]{geometry}
+\usepackage{mathptmx}          % Times New Roman, as the handout requires
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{caption}
+\usepackage{fancyvrb}
+\usepackage{multirow}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{../figures/}{figures/}{./}}
+\captionsetup{font=small}
+
+% Marks a number that is not in yet. Search for TBD before submitting.
+\newcommand{\TBD}[1]{\textbf{[TBD#1]}}
+
+\title{\vspace{-2em}RegExplain: Nucleotide-Level Attributions and Counterfactual\\
+Sequences for the Regulatory Code}
+\author{Johnny Weng Lin\\McGill ID: 261135430}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-1.5em}
+
+\begin{abstract}
+\noindent
+We test whether explanation methods give the right answer in a case where the
+right answer is already known. We built a simulated DNA dataset in which one 7
+base pair motif, GATA1 with consensus TGATAAG, is the only cause of binding,
+and trained a small CNN on it that reached a test AUROC of 0.931. Because we
+planted the signal ourselves we know the truth for every sequence, so we can
+grade each explanation method instead of judging it by eye. We compared two
+attribution methods, in-silico mutagenesis (ISM) and DeepLIFT, and three
+counterfactual methods, DiCE-gradient, DiCE-genetic and a greedy baseline, and
+checked every counterfactual with FIMO, a motif scanner that never sees the
+model. The attribution results were reasonable: DeepLIFT reached a motif AUPRC
+of 0.678 against a random baseline of 0.138. The counterfactual results were
+not. All three methods flipped the prediction on every query, but the fraction
+that built the real motif ranged from 65\% for DiCE-gradient down to 6\% for
+greedy, which was also by far the sparsest method at a median of 2 edits.
+Greedy's edits overlap the top ISM positions better than any other method,
+0.72 against a random control of 0.10, and restricting greedy to the top 5 ISM
+positions alone still flips 90\% of queries. The attribution method and the
+counterfactual method agree closely and both are wrong about the biology 94\%
+of the time, so agreement between two explanation methods is not evidence that
+either one is correct.
+\end{abstract}
+
+\section{Introduction and motivation}
+
+Transcription factors read the genome through short sequence motifs, and a
+single substitution inside a motif can abolish binding. Convolutional networks
+in the style of DeepBind \cite{deepbind} and Basset \cite{basset} predict
+binding from sequence accurately but learn the regulatory code as a black box.
+The harder question is whether they are accurate for the right reason, and
+whether the tools we use to explain them tell us the truth. On real data there
+is no answer key, so if an explanation method is wrong nothing in the normal
+workflow catches it. This project builds a dataset where the answer is known
+in advance: we generate random DNA, plant the GATA1 motif in positives only,
+and record the position of every copy, so any explanation can be scored
+against ground truth.
+
+We study two families. Attribution methods (xAI) answer ``which letters pushed
+the prediction up or down?'' and return a score per position. Counterfactual
+methods (cAI) answer ``what would I change to flip this prediction?'' and
+return an edited sequence \cite{dice}. The counterfactual question is the more
+interesting one for biology, because the edited sequence is a concrete
+prediction that could be tested in a lab. It is also the one that fails
+invisibly. A counterfactual method only has to make the model change its mind;
+it does not have to make the sequence biologically sensible. If the model has
+a weakness the method will find it and use it, and the output still looks like
+a valid answer. We therefore check every counterfactual with FIMO
+\cite{fimo}, a motif scanner that uses the published matrix and never sees the
+network. E1 characterizes the model, E2 compares the attribution methods, E3
+compares the counterfactual methods, and E4 asks whether the two families
+agree.
+
+\section{Data and model}
+
+\paragraph{Tier 0 simulation.}
+Each example is 101 base pairs over A, C, G, T, encoded as 0 to 3. Background
+bases are drawn independently with probabilities 0.3, 0.2, 0.2, 0.3. The
+background is skewed on purpose, because real DNA is skewed and a motif that
+stands out against a uniform background can be much harder to find against a
+realistic one. Positives receive one to three copies of the GATA1 matrix at
+random positions, each copy drawn column by column rather than pasted in as a
+fixed string, so planted instances are not identical. Negatives receive no
+motif. A stored mask records which positions belong to a planted motif, and
+that mask is the ground truth for E2.
+
+\paragraph{Why the negatives are composition-matched, not random sequence.}
+This is the most important decision in the data, and getting it wrong
+invalidates the project. If negatives differ in base composition from
+positives, the model reaches a very high AUROC by counting G and C, and every
+counterfactual becomes a GC-raising artifact instead of a motif. We draw
+positives and negatives from the identical background process and add the
+motif only to positives, so composition is matched by construction and motif
+content is the only systematic difference between classes. Two results say
+this worked: our test AUROC is 0.931 rather than the 0.99 a GC shortcut
+produces, and the mean GC change across all E3 counterfactuals is between
+$-0.001$ and $-0.011$, essentially zero. The supplied Tier 1 data solves the
+same problem differently, using dinucleotide-preserving shuffles of the real
+positives, which hold GC and CpG fixed to six decimals while destroying motif
+syntax. Both designs exist for one reason: the negatives must differ from the
+positives in motif content and nothing else.
+
+\paragraph{Gates and splits.}
+The simulation refuses to write data unless the motif carries at least 8 bits
+of information against the background (ours has 8.54) and a plain position
+weight matrix scan reaches AUROC 0.9. The second gate matters more: it proves
+the signal is learnable without a network, so a later CNN failure is a model
+problem, not a data problem. The dataset is 10,000 sequences split 7,000 /
+1,500 / 1,500, 48.8\% positive in test, with 6.90\% of nucleotides in a motif.
+A random split is safe here only because every sequence is an independent draw
+from the generator, so there are no repeats or shared regions to leak through.
+Real genomes have repeats and paralogs, which is why the supplied Tier 1
+splits are chromosome held-out and must not be changed.
+
+\paragraph{Model.}
+A DeepBind and Basset style 1D CNN: convolution 4 to 64 channels with kernel
+15, ReLU, max pool 4, convolution 64 to 64 with kernel 7, ReLU, global max
+pool over position, dense 64 to 32, ReLU, linear to one output. 34,753
+parameters, trained with binary cross entropy on logits, Adam at $10^{-3}$,
+batch 128, 15 epochs, best validation checkpoint kept. The first layer filters
+are 15 base pairs wide although the motif is 7, which leaves room for flanking
+context and lets E1 check whether a filter learned anything outside the motif.
+The global max pool makes the model position-invariant, which it must be,
+because motifs are placed at random positions. A second model was trained on a
+second, independently simulated dataset; it is used only for transferability
+in E3, and using independent data makes that test stronger because the second
+network never saw the first one's training sequences.
+
+One implementation detail caused a silent bug worth recording: the network
+uses three separate \texttt{nn.ReLU()} modules rather than one reused three
+times. Captum \cite{captum} hooks each non-linear layer, so a module reused at
+three depths gets three sets of hooks it cannot tell apart and DeepLIFT
+returns wrong numbers with no warning and no crash.
+
+\section{Methods}
+
+\paragraph{Attribution.}
+\textbf{ISM} substitutes each of the three other bases at every position,
+re-runs the model, and takes the mean probability lost as that position's
+importance, needing about $3L$ forward passes. \textbf{DeepLIFT}
+\cite{deeplift} propagates the difference between the actual and a reference
+prediction back through the network in one pass. It is faster but adds a
+choice ISM does not have. We used an average over 10 dinucleotide-preserving
+shuffles of the same sequence (Altschul--Erikson \cite{dinuc}), which keeps all
+16 base pair counts while destroying their order, so the reference matches the
+sequence in composition but has no motif. We also ran a flat 0.25 reference to
+measure how much that choice matters.
+
+\paragraph{Counterfactuals.}
+All three methods take a test sequence the model scores below 0.5 and edit it
+above 0.5. Edits are confined to the middle 41 positions, 30 to 70, which
+bounds search cost, caps counterfactual density, and keeps the methods
+comparable. We used 30 queries with $k=4$ each, 120 counterfactuals per
+method; the handout permits 30 queries for groups of one.
+\textbf{DiCE-gradient} treats the sequence as 101 categorical features with
+four levels, one-hot encodes to 404 columns, relaxes to $[0,1]$, optimizes
+with a gradient and takes the argmax. Column names must be zero padded as
+\texttt{p000} to \texttt{p100}, because DiCE groups one-hot columns by name
+prefix: named \texttt{p1}, the feature also captures \texttt{p10\_A} through
+\texttt{p100\_T}, giving groups of 48 columns instead of 4, a sum-to-one
+penalty of 27,806 against a hinge loss of 3.7, and an empty editable feature
+set, so nothing moves for 5,000 iterations. \textbf{DiCE-genetic} only queries
+the model, with \texttt{proximity\_weight=0.0} as required. \textbf{Greedy}
+repeatedly makes whichever substitution raises the probability most and stops
+at the flip; to get $k=4$ from a deterministic method we force the first edit
+to be the first, second, third or fourth best opening move. Its diversity is
+therefore low by construction.
+
+\paragraph{E4 definitions.}
+Overlap is precision@$k$ and recall@$k$ of the edited positions against the
+top-$k$ attribution positions, always beside a random control drawing $k$
+positions from the same window. Precision is normalized by
+$\min(|\text{edits}|,k)$, not by $k$: dividing by $k$ caps a 2-edit
+counterfactual at $2/k$ however well placed its edits are, penalizing a method
+for being sparse. Necessity and sufficiency follow Vlontzou et al.
+\cite{vlontzou}, adapted from features to positions, and both re-run the
+counterfactual search under a constraint rather than editing an existing
+answer. \textbf{Necessity} of a set $S$ lets only $S$ change and reports the
+fraction of queries still yielding a valid counterfactual. \textbf{Sufficiency}
+of $S$ freezes $S$ at its original bases, lets the rest of the window move, and
+reports the fraction of counterfactuals the freeze destroys. Both are run for
+the top 5 and top 10 positions by ISM, by DeepLIFT, and at random, requesting
+one counterfactual per query since the metric only asks whether one exists.
+
+\section{Results}
+
+\subsection{E1: model quality, calibration and filters}
+
+Test AUROC is 0.9314 with AUPRC 0.9325 on the first dataset and 0.9294 with
+0.9426 on the second. AUROC only sees the order of the scores, so we also
+measured calibration (Figure~\ref{fig:e1}, left): Brier 0.0993 and expected
+calibration error 0.0209, so the model is well calibrated and needs no
+temperature scaling. The only wobble is the 0.5 to 0.6 bin, which holds 48
+sequences and is noise. One fact matters later: 53\% of the test set falls in
+the two extreme bins, so the model is decisive and few sequences sit near the
+boundary, which limits the pool of E3 queries.
+
+We converted each first-layer filter to a position weight matrix from
+activations rather than raw weights, because raw weights show what a filter
+would like in theory while activations show what it responds to in real data.
+We took every 15 base pair window whose activation exceeds half that filter's
+maximum, counted bases per column, and matched the result against GATA1 across
+all offsets and both strands. All 64 filters fired often enough to build a
+matrix. Matches numbered 44 at $r\geq0.5$, 23 at $r\geq0.75$, 15 at
+$r\geq0.9$ and 9 at $r\geq0.99$, best $r=0.999$. Stated plainly, layer 1
+recovered the motif almost exactly and did so nine times over. The four best
+(Figure~\ref{fig:e1}, right) spell TGATAAG with flanks flat near 0 bits, so
+the filters learned the motif and not an artifact of the generator. This
+justifies everything afterwards: had layer 1 not recovered the motif, the rest
+of the report would describe a broken model. Two further points. Nine filters
+are near duplicates differing only in offset, so the network spent much of its
+capacity on redundant copies of one pattern. And all 23 matches are on the
+forward strand, none on the reverse, because the simulation plants only the
+forward strand so the model never needed the reverse complement. Real ChIP-seq
+data has both, making this a Tier 0 artifact.
+
+\begin{figure}[htbp]
+\centering
+\begin{minipage}[c]{0.37\textwidth}
+\centering
+\includegraphics[width=\linewidth]{e1_calibration_tier0.png}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.60\textwidth}
+\centering
+\includegraphics[width=0.78\linewidth]{e1_filter_logos_tier0.png}
+\end{minipage}
+\caption{Left: calibration on the test set; the dashed line is perfect
+calibration. Right: the four first-layer filters matching GATA1 best, as
+information content logos. Flat flanks mean these filters learned the motif
+and nothing else.}
+\label{fig:e1}
+\end{figure}
+
+\subsection{E2: ISM versus DeepLIFT}
+
+Both methods ran on the same 200 bound test sequences, in which 13.8\% of
+nucleotides are motif (Table~\ref{tab:e2}).
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+ & ISM & DeepLIFT (shuffled ref) & Random control \\
+\midrule
+Motif AUPRC (higher is better) & 0.517 & \textbf{0.678} & 0.138 \\
+Deletion AUC (lower is better) & 0.201 & \textbf{0.192} & 0.562 \\
+Spearman, DeepLIFT vs ISM & \multicolumn{2}{c}{0.767 (IQR 0.711 to 0.807)} & --- \\
+Reference sensitivity, shuffled vs uniform & \multicolumn{2}{c}{0.930 (IQR 0.911 to 0.944)} & --- \\
+Seconds per sequence & 0.003 & 0.010 & --- \\
+\bottomrule
+\end{tabular}
+\caption{Attribution results on 200 bound test sequences. The random AUPRC of
+0.138 matches the 13.8\% base rate of motif nucleotides, which is what a
+random score should give.}
+\label{tab:e2}
+\end{table}
+
+DeepLIFT recovers the true motif positions better than ISM, 0.678 against
+0.517, both far above random. The reason is ISM saturation. Positives carry
+one to three motif copies and the global max pool only asks whether the
+pattern is present somewhere, so knocking out one nucleotide of one copy
+barely moves the prediction while another intact copy remains. ISM scores
+those positions near zero even though they are genuinely motif. DeepLIFT does
+not re-run the model and is not subject to this.
+
+The deletion curves (Figure~\ref{fig:e2}, left) are nearly tied at 0.201 and
+0.192 against 0.562 for random, and that near-tie should not be taken at face
+value. The deletion metric is built from the same single-position replacement
+operation ISM performs, so ISM is scored on the quantity it optimizes, which
+flatters it relative to its actual motif recovery. The two metrics disagree
+because they ask different questions: motif AUPRC asks whether the attribution
+matches the biology, the deletion curve asks whether it matches the model. A
+method can track the model closely and still rank the biological positions
+worse, which is what ISM does here. The two methods agree only moderately
+(median Spearman 0.767). Swapping the shuffled reference for a flat 0.25
+reference gives a median Spearman of 0.930 and an identical AUPRC of 0.678, so
+here the reference choice barely matters; we report it because usually it
+does.
+
+\begin{figure}[htbp]
+\centering
+\begin{minipage}[c]{0.38\textwidth}
+\centering
+\includegraphics[width=\linewidth]{e2_deletion_curve.png}
+\end{minipage}\hfill
+\begin{minipage}[c]{0.59\textwidth}
+\centering
+\includegraphics[width=\linewidth]{e2_logo_example.png}
+\end{minipage}
+\caption{Left: deletion curves, replacing positions in attribution order with
+bases from a shuffle of the same sequence. Right: DeepLIFT attributions for
+one randomly chosen bound test sequence, red bars marking true planted motifs.}
+\label{fig:e2}
+\end{figure}
+
+The randomly chosen example on the right shows an honest problem with our
+ground truth. The planted instance near position 34 is weak in the attribution
+and there is strong signal near position 18 where nothing was planted. This is
+not a bug: the copy at 34 came out as ACATAGG, three mismatches from
+consensus, because copies are drawn from the frequency matrix, while the
+signal at 18 is TGATAAC, a chance near-consensus match in the background.
+Across the 200 sequences 4.4\% of planted instances are three or more
+mismatches from consensus, and we found 27 chance near-consensus sites at
+positions the mask calls background. The mask is therefore noisy, which caps
+the motif AUPRC any method can reach.
+
+\subsection{E3: DiCE-gradient versus DiCE-genetic versus greedy}
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\begin{tabular}{lccc|c}
+\toprule
+Metric & DiCE-gradient & DiCE-genetic & Greedy & Reference run \\
+\midrule
+\% valid CFs, unique and in target class & 100 & 100 & 86.7 & 100 / 100 / 100 \\
+\% in target class only & 100 & 100 & 100 & --- \\
+Sparsity, median edits (IQR) & 8 (6--10) & 25 (24--26) & \textbf{2 (1--2)} & 7 / 26 / 2 \\
+Normalized Hamming $d_H/L$ & 0.079 & 0.248 & 0.020 & --- \\
+Proximity $1-d_H/L$ & 0.921 & 0.753 & \textbf{0.980} & --- \\
+Change in GC content & $-0.006$ & $-0.011$ & $-0.001$ & --- \\
+Fraction of the 41 bp window rewritten & 20\% & 61\% & 5\% & 18 / 63 / 5 \\
+Diversity, mean pairwise Hamming & 12.0 & \textbf{25.7} & 2.8 & 11.7 / 27.4 / 2.5 \\
+\textbf{Motif creation rate} & \textbf{65\%} & 32\% & 6\% & 57 / 26 / 4 \\
+Median best-hit $p$, original $\rightarrow$ CF & $1.0 \rightarrow 6.1\!\times\!10^{-5}$ & $1.0 \rightarrow 1.0$ & $1.0 \rightarrow 1.0$ & --- \\
+Transferability to the second model & 97\% & 88\% & 82\% & 86 / 83 / 73 \\
+Seconds per query & 88.16 & 4.12 & 0.06 & 28.4 / 3.1 / 0.03 \\
+\bottomrule
+\end{tabular}
+\caption{The full Section 7.2 metric set: 30 queries, $k=4$, 41 editable
+positions, 120 counterfactuals per method. The last column is the handout's
+reference run, ordered gradient / genetic / greedy.}
+\label{tab:e3}
+\end{table}
+
+Table~\ref{tab:e3} gives the full metric set. Every method flipped the label
+on every query, so class validity separates nothing. Under the stricter
+definition that also requires the $k$ answers to be distinct, greedy drops to
+86.7\%: 16 of its 120 answers are duplicates, because forcing a different
+opening move does not always lead to a different final sequence. Sparsity
+ranks greedy first by a wide margin, 2 edits against 8 and 25, proximity
+agrees, and greedy is about 1,500 times faster than the gradient method. On
+validity, sparsity, proximity and speed, greedy is the clear winner.
+
+Motif creation shows that conclusion is wrong. The gradient method builds a
+FIMO-detectable motif in 65\% of cases, the genetic method 32\%, greedy 6\%.
+The best-hit $p$-value says the same thing: only the gradient method moves the
+median from no hit at all to $6.1\times10^{-5}$. Greedy is four times sparser
+than the gradient method and creates the motif eleven times less often.
+Sparsity and correctness are not the same axis, and here they point in
+opposite directions. Note too that the gradient method's median counterfactual
+uses 8 edits against a 7 base pair motif: it is not finding the cheapest way
+to fool the model, it is writing the motif.
+
+Motif creation is a strict test here. GATA1 is 7 base pairs, so at $p<10^{-4}$
+only the exact consensus TGATAAG scores a hit, and every hit we saw scored
+12.716 with $p=6.1\times10^{-5}$. One base off and there is no hit, making the
+metric pass-or-fail rather than graded. We applied no Benjamini--Hochberg
+correction; \texttt{memelite} reports $p$-values only and we use the raw
+threshold.
+
+\begin{figure}[htbp]
+\centering
+\begin{BVerbatim}[fontsize=\scriptsize]
+dice_gradient, query #20  edits=10  P(bound): 0.026 -> 0.995  second model: 0.996
+pos         30        40        50        60        70
+original  GTCACGAATCTTTCCGTTTGCTCAACTGAAAGTACCCCCGGTCTTT
+counterf  GTCAAGAATCCTATCGTTTGATGATAAGAAAGTACCCCCGTTCTTT
+edits         ^     ^ ^^      ^ ^ ^^^             ^
+FIMO hit                       [-----]
+          created TGATAAG at 49-56, p = 6.1e-05
+
+greedy, query #7  edits=1  P(bound): 0.200 -> 0.918  second model: 0.686
+pos         30        40        50        60        70
+original  ACTGGCGTAAACAAGGGCTAATCGTATCCGGACAAGAATTGTACCC
+counterf  ACTGGCGTAAACAAGGGCTAATCGTATCCGGATAAGAATTGTACCC
+edits                                     ^
+FIMO hit
+          (no new FIMO hit: label flipped without building anything recognizable)
+\end{BVerbatim}
+\caption{Two alignments, both chosen at random. The greedy example changes one
+base, moves the prediction from 0.200 to 0.918, and produces GGATAAG, one base
+from the consensus and not a hit.}
+\label{fig:align}
+\end{figure}
+
+Transferability gives a third picture. All three methods transfer between 82\%
+and 97\% while motif creation ranges from 6\% to 65\%. Greedy fools the second
+model, trained on completely separate data, 82\% of the time while building a
+real motif 6\% of the time, so two independently trained networks share the
+same shortcut. Low transferability would have proved we were making
+adversarial examples; the converse does not hold, and reporting
+transferability alone would have made greedy look far better than it is.
+
+\subsection{E4: where xAI and cAI meet}
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\begin{tabular}{llcc|cc|cc}
+\toprule
+& & \multicolumn{2}{c|}{Overlap, top-5} & \multicolumn{2}{c|}{Necessity} & \multicolumn{2}{c}{Sufficiency} \\
+Method & Attribution & prec@5 & rec@5 & top-5 & top-10 & top-5 & top-10 \\
+\midrule
+\multirow{3}{*}{DiCE-gradient}
+ & ISM & 0.441 & 0.281 & 93\% & --- & 0\% & --- \\
+ & DeepLIFT & 0.296 & 0.183 & 63\% & --- & 0\% & --- \\
+ & \emph{random} & \emph{0.180} & \emph{0.113} & --- & --- & --- & --- \\
+\midrule
+\multirow{3}{*}{DiCE-genetic}
+ & ISM & 0.623 & 0.126 & 93\% & --- & 0\% & --- \\
+ & DeepLIFT & 0.603 & 0.121 & --- & --- & --- & --- \\
+ & \emph{random} & \emph{0.578} & \emph{0.117} & --- & --- & --- & --- \\
+\midrule
+\multirow{3}{*}{Greedy}
+ & ISM & \textbf{0.717} & \textbf{0.717} & 90\% & 97\% & 0\% & 0\% \\
+ & DeepLIFT & 0.310 & 0.310 & 63\% & 93\% & 0\% & 0\% \\
+ & \emph{random} & \emph{0.099} & \emph{0.099} & \emph{30\%} & \emph{73\%} & \emph{0\%} & \emph{0\%} \\
+\bottomrule
+\end{tabular}
+\caption{E4 results. Overlap precision is normalized by
+$\min(|\text{edits}|,k)$. Necessity is the fraction of queries still yielding
+a valid counterfactual when only the top-$k$ positions may change.
+Sufficiency is the fraction of counterfactuals destroyed by freezing those
+positions. Each method's random control sits below its two real rows. A
+dash marks a configuration we did not run: each constrained search re-runs
+the whole counterfactual optimisation, so the full grid costs several hours
+per DiCE method. Overlap is complete for all three methods.}
+\label{tab:e4}
+\end{table}
+
+\paragraph{Overlap.}
+In Table~\ref{tab:e4} the DiCE-genetic block is the clearest warning. Its
+precision against ISM is 0.623 and its random control is 0.578; at top-10 the
+two are 0.595 and 0.595, identical. The genetic method edits a median of 25 of
+41 window positions, so by chance a random set of $k$ positions contains an
+edited one about $25/41=0.61$ of the time, which is exactly the observed
+value. There is no signal in it, and without the control beside it 0.62 would
+have looked like the best result in the table. Greedy is the opposite case and
+gives the strongest signal we measured: 0.717 against a control of 0.099 at
+top-5, and 0.876 against 0.206 at top-10. Its two edits land on the positions
+ISM calls important almost every time. The gradient method sits between, 0.441
+against 0.180. All three overlap ISM better than DeepLIFT, reversing E2.
+
+\paragraph{Necessity and sufficiency.}
+Restricting greedy to the top 5 ISM positions still flips 90\% of queries, and
+the top 10 reaches 97\%, against random controls of 30\% and 73\%. The gap to
+the control shows the attribution is doing real work in choosing them.
+Sufficiency is 0\% in every setting: freezing the top positions never prevents
+a flip, because the remaining 31 to 36 window positions can always produce
+one. This is a property of the task, not a bug, and it is the same shape as
+the Vlontzou et al. result \cite{vlontzou}, where the top positions are
+sufficient but not necessary. What it implies about the model is that no small
+set of positions is one the model depends on. The window is full of routes to
+a positive prediction, and the attribution methods identify the cheapest route
+rather than the only one.
+We ran the full six-configuration grid for greedy, and for the two DiCE
+methods only the configurations shown, because each constrained search
+re-runs the entire counterfactual optimisation and the complete grid costs
+several hours per method. Where we do have DiCE numbers they agree closely
+with greedy. Necessity of the top-5 ISM positions is 93\% for both DiCE
+methods against 90\% for greedy, and necessity of the top-5 DeepLIFT
+positions is 63\% for DiCE-gradient, which is exactly greedy's value.
+Sufficiency is 0\% in every configuration we measured, for all three
+methods. The agreement is expected rather than surprising: necessity asks
+whether a valid counterfactual exists anywhere inside five positions, which
+is a small enough space that any competent search finds the answer, so the
+number is a property of the model and the attribution ranking rather than of
+the counterfactual method. That is itself the useful reading, because it
+means the 90 to 93\% figure is telling us about the model, not about DiCE.
+
+\paragraph{ISM beats DeepLIFT here, reversing E2.}
+ISM predicts where the edits land better than DeepLIFT for every method and
+both values of $k$, even though DeepLIFT won on motif AUPRC. This is not a
+scaling artifact: DeepLIFT's magnitudes are about three times larger than
+ISM's on these sequences. ISM asks exactly the question the counterfactual
+methods ask, what happens if this base changes, so the gradient and greedy
+searches climb the surface ISM measures. DeepLIFT attributes the current
+prediction against a reference, and these queries are negatives with a mean
+predicted probability of 0.153, so there is little prediction to attribute.
+The method that recovers the biology better is the worse predictor of what the
+counterfactual methods do.
+
+\section{Discussion and limitations}
+
+The three counterfactual methods are nearly indistinguishable on the standard
+metrics and very different on the one metric that uses outside information.
+All three flip every query, all three transfer between 82\% and 97\%, and
+sparsity, proximity and speed all rank greedy first. Only the FIMO check
+separates them, by a factor of eleven.
+
+Greedy is the result we would highlight. It has the \emph{highest}
+edit--attribution overlap of the three methods, 0.72 against a control of
+0.10, and restricting it to the five positions ISM calls most important still
+flips 90\% of queries. By every internal consistency check available, the
+attribution method and the counterfactual method agree with each other more
+closely for greedy than for either DiCE method. And greedy builds the real
+motif 6\% of the time. The single-edit example in Figure~\ref{fig:align} shows
+how: one base change produces GGATAAG, the model treats that as binding, FIMO
+does not count it. The model responds to a 6 out of 7 match, ISM faithfully
+reports that it does, and greedy faithfully exploits it. Nothing in that chain
+is broken. Every component does its job correctly and the output is still
+biologically wrong.
+
+The practical conclusion is that agreement between explanation methods is not
+validation, and the more closely two methods agree the more confident a wrong
+conclusion can become. Looking only at overlap, necessity and sufficiency we
+would have ranked greedy first on every axis we could measure. We found the
+problem only with a scanner that never saw the model, and most real
+applications have no such check. A second conclusion is that these metrics are
+easy to misread without controls: the genetic method's 0.62 overlap is chance,
+and it is visible as chance only because the control sits beside it. The right
+claim from this work is that the model's decision is consistent with the known
+GATA1 motif, and that the gradient method's counterfactuals are consistent
+with it too. We are not claiming to have found a regulatory element.
+
+\paragraph{Limitations.}
+The Tier 0 motif check is not fully independent: the same GATA1 matrix
+generated the data, provided the signal the CNN learned, and scores the
+counterfactuals. FIMO never sees the model, so the check has force, but it is
+not the independent answer key real data provides. \textbf{We did not run the
+Tier 1 transfer check}, which the handout permits for groups of one provided
+we say so and state the consequence. The consequence is that we cannot claim
+our motif creation rates hold against an answer key the model could not have
+seen: on Tier 0 the generating matrix, the training signal and the evaluation
+matrix are one object, so 65\% and 6\% are measured in a closed loop. Only a
+JASPAR CTCF comparison on real peaks \cite{jaspar} breaks that loop, and we
+did not make it. The \emph{ordering} of the three methods survives, because
+all three face the same circular check and the circularity cannot favour one
+over another; the absolute value of any motif creation rate does not.
+
+Smaller limitations: the ground truth mask is noisy, so the E2 motif AUPRC has
+an unmeasured ceiling below 1.0. The simulation plants only the forward strand
+and the model learned only forward strand filters. E3 and E4 use 120
+counterfactuals per method, so the percentages carry real uncertainty and we
+computed no confidence intervals. The E4 necessity and sufficiency grid is
+complete only for greedy; for the two DiCE methods we measured three of the
+twelve configurations, so our claim that the three counterfactual methods
+agree on necessity rests on three matched comparisons rather than twelve. We studied one motif in one simulated
+setting, and a longer or more degenerate motif would behave differently,
+because the strictness of the FIMO threshold depends heavily on motif length.
+The most valuable next step is running E3 and the motif creation check on Tier
+1 against the real CTCF motif, which removes the circularity above. After that
+we would bootstrap over queries for confidence intervals, and test whether
+adding a motif creation term to the counterfactual objective fixes greedy,
+which would say whether these methods fail because they cannot build motifs or
+only because nothing asks them to.
+
+\section*{Contributions}
+
+Completed individually. All code, experiments, figures and writing are my own.
+
+\begin{thebibliography}{9}
+\footnotesize
+\bibitem{deepbind} Alipanahi B, Delong A, Weirauch MT, Frey BJ. Predicting the
+sequence specificities of DNA- and RNA-binding proteins by deep learning.
+\emph{Nature Biotechnology} 33(8):831--838, 2015.
+\bibitem{basset} Kelley DR, Snoek J, Rinn JL. Basset: learning the regulatory
+code of the accessible genome with deep convolutional neural networks.
+\emph{Genome Research} 26(7):990--999, 2016.
+\bibitem{deeplift} Shrikumar A, Greenside P, Kundaje A. Learning important
+features through propagating activation differences. \emph{ICML} 3145--3153,
+2017.
+\bibitem{dice} Mothilal RK, Sharma A, Tan C. Explaining machine learning
+classifiers through diverse counterfactual explanations. \emph{FAT*} 2020,
+607--617.
+\bibitem{vlontzou} Vlontzou ME, Athanasiou M, Dalakleidi KV, Skampardoni I,
+Davatzikos C, Nikita K. A comprehensive interpretable machine learning
+framework for mild cognitive impairment and Alzheimer's disease diagnosis.
+\emph{Scientific Reports} 15:8410, 2025.
+\bibitem{captum} Kokhlikyan N, et al. Captum: a unified and generic model
+interpretability library for PyTorch. \emph{arXiv:2009.07896}, 2020.
+\bibitem{fimo} Grant CE, Bailey TL, Noble WS. FIMO: scanning for occurrences
+of a given motif. \emph{Bioinformatics} 27(7):1017--1018, 2011.
+\bibitem{dinuc} Altschul SF, Erikson BW. Significance of nucleotide sequence
+alignments: a method for random sequence permutation that preserves
+dinucleotide and codon usage. \emph{Molecular Biology and Evolution}
+2(6):526--538, 1985.
+\bibitem{jaspar} JASPAR: the open-access database of transcription factor
+binding profiles. Release 11, 2026. \url{https://jaspar.elixir.no}
+\end{thebibliography}
+
+\end{document}
